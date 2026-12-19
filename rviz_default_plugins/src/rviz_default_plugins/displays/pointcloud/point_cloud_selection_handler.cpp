@@ -76,6 +76,15 @@ PointCloudSelectionHandler::PointCloudSelectionHandler(
 {
 }
 
+uint64_t PointCloudSelectionHandler::handleToIndex(uint64_t handle) const
+{
+  const uint64_t drawn = (handle & 0xffffffff) - 1;
+  if (cloud_info_->gpu_ && cloud_info_->gpu_layout_.stride > 1) {
+    return drawn * cloud_info_->gpu_layout_.stride;
+  }
+  return drawn;
+}
+
 PointCloudSelectionHandler::~PointCloudSelectionHandler()
 {
   for (auto property_hash : property_hash_) {
@@ -171,7 +180,7 @@ void PointCloudSelectionHandler::onSelect(const rviz_common::interaction::Picked
 
     sensor_msgs::msg::PointCloud2::ConstSharedPtr message = cloud_info_->message_;
 
-    Ogre::Vector3 pos = cloud_info_->transformed_points_[index].position;
+    Ogre::Vector3 pos = cloud_info_->pointPosition(index);
     pos = cloud_info_->scene_node_->convertLocalToWorldPosition(pos);
 
     float size = box_size_ * 0.5f;
@@ -207,7 +216,7 @@ void PointCloudSelectionHandler::addPositionProperty(
   rviz_common::properties::VectorProperty * pos_prop =
     new rviz_common::properties::VectorProperty(
     "Position",
-    cloud_info_->transformed_points_[index].position,
+    cloud_info_->pointPosition(index),
     "",
     parent);
   pos_prop->setReadOnly(true);

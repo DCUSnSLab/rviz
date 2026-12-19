@@ -63,6 +63,7 @@
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_selection_handler.hpp"
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_transformer.hpp"
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_transformer_factory.hpp"
+#include "rviz_default_plugins/displays/pointcloud/auto_point_stride.hpp"
 #include "rviz_default_plugins/visibility_control.hpp"
 
 #endif
@@ -77,8 +78,10 @@ namespace properties
 {
 
 class BoolProperty;
+class EditableEnumProperty;
 class EnumProperty;
 class FloatProperty;
+class IntProperty;
 
 }  // namespace properties
 
@@ -104,6 +107,9 @@ struct RVIZ_DEFAULT_PLUGINS_PUBLIC CloudInfo
   void setSelectable(
     bool selectable, float selection_box_size, rviz_common::DisplayContext * context);
 
+  /// Position of a point in the frame of message_, read from the message.
+  Ogre::Vector3 pointPosition(uint64_t index) const;
+
   rclcpp::Time receive_time_;
 
   Ogre::SceneManager * manager_;
@@ -114,7 +120,14 @@ struct RVIZ_DEFAULT_PLUGINS_PUBLIC CloudInfo
   std::shared_ptr<rviz_rendering::PointCloud> cloud_;
   PointCloudSelectionHandlerPtr selection_handler_;
 
+  /// Filled by the CPU path and moved into cloud_ when it is drawn.
   std::vector<rviz_rendering::PointCloud::Point> transformed_points_;
+
+  /// When set, cloud_ draws message_ on the GPU and transformed_points_ stays empty.
+  bool gpu_ = false;
+  rviz_rendering::PointCloud::GpuLayout gpu_layout_;
+  rviz_rendering::PointCloud::GpuColor gpu_color_;
+  rviz_rendering::PointCloud::GpuSize gpu_size_;
 
   Ogre::Quaternion orientation_;
   Ogre::Vector3 position_;
@@ -150,6 +163,9 @@ public:
   void addMessage(sensor_msgs::msg::PointCloud::ConstSharedPtr cloud);
   void addMessage(sensor_msgs::msg::PointCloud2::ConstSharedPtr cloud);
 
+  /// Whether cloud would be drawn on the GPU, which skips points with non-finite coordinates.
+  bool drawsOnGpu(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud);
+
   rviz_common::Display * getDisplay() {return display_;}
 
   void onDisable();
@@ -164,6 +180,14 @@ public:
   rviz_common::properties::EnumProperty * color_transformer_property_;
   rviz_common::properties::EnumProperty * style_property_;
   rviz_common::properties::FloatProperty * decay_time_property_;
+  rviz_common::properties::IntProperty * point_stride_property_;
+  AutoPointStride auto_point_stride_;
+  rviz_common::properties::EditableEnumProperty * size_field_property_;
+  rviz_common::properties::FloatProperty * size_min_scale_property_;
+  rviz_common::properties::FloatProperty * size_max_scale_property_;
+  rviz_common::properties::BoolProperty * size_auto_bounds_property_;
+  rviz_common::properties::FloatProperty * size_min_value_property_;
+  rviz_common::properties::FloatProperty * size_max_value_property_;
 
   void setAutoSize(bool auto_size);
 
@@ -175,6 +199,7 @@ private Q_SLOTS:
   void updateStyle();
   void updateBillboardSize();
   void updateAlpha();
+  void updateSizeField();
   void updateXyzTransformer();
   void updateColorTransformer();
   void setXyzTransformerOptions(rviz_common::properties::EnumProperty * prop);
@@ -188,6 +213,13 @@ private:
   bool transformPoints(
     const CloudInfoPtr & cloud_info, V_PointCloudPoint & cloud_points, bool update_transformers);
   void setProblematicPointsToInfinity(V_PointCloudPoint & cloud_points);
+  bool gpuPathFor(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud,
+    const PointCloudTransformerPtr & xyz_trans, const PointCloudTransformerPtr & color_trans,
+    rviz_rendering::PointCloud::GpuLayout & layout);
+  void drawCloud(const CloudInfoPtr & cloud_info);
+  rviz_rendering::PointCloud::GpuSize gpuSize(
+    const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud, bool gpu);
   void updateStatus();
 
   PointCloudTransformerPtr getXYZTransformer(
@@ -235,6 +267,7 @@ private:
   std::mutex new_clouds_mutex_;
 
   L_CloudInfo obsolete_cloud_infos_;
+  std::shared_ptr<rviz_rendering::PointCloud> spare_cloud_;
 
   struct TransformerInfo
   {
@@ -252,6 +285,7 @@ private:
   bool new_xyz_transformer_;
   bool new_color_transformer_;
   bool needs_retransform_;
+  V_string size_fields_;
 
   std::unique_ptr<PointCloudTransformerFactory> transformer_factory_;
 

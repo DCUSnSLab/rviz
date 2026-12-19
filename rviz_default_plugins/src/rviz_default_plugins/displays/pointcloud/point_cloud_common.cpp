@@ -29,7 +29,11 @@
 
 
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_common.hpp"
+#include "rviz_default_plugins/displays/latency_log.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cstring>
 #include <memory>
 #include <set>
 #include <string>
@@ -45,10 +49,14 @@
 
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_to_point_cloud2.hpp"
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_helpers.hpp"
+#include "rviz_default_plugins/displays/pointcloud/transformers/xyz_pc_transformer.hpp"
 #include "rviz_common/display.hpp"
 #include "rviz_common/display_context.hpp"
+#include "rviz_common/properties/bool_property.hpp"
+#include "rviz_common/properties/editable_enum_property.hpp"
 #include "rviz_common/properties/enum_property.hpp"
 #include "rviz_common/properties/float_property.hpp"
+#include "rviz_common/properties/int_property.hpp"
 #include "rviz_common/properties/vector_property.hpp"
 #include "rviz_common/uniform_string_stream.hpp"
 #include "rviz_common/validate_floats.hpp"
@@ -90,6 +98,19 @@ void CloudInfo::setSelectable(
   }
 }
 
+Ogre::Vector3 CloudInfo::pointPosition(uint64_t index) const
+{
+  Ogre::Vector3 position;
+  const uint8_t * point = message_->data.data() + index * message_->point_step;
+  std::memcpy(
+    &position.x, point + message_->fields[findChannelIndex(message_, "x")].offset, sizeof(float));
+  std::memcpy(
+    &position.y, point + message_->fields[findChannelIndex(message_, "y")].offset, sizeof(float));
+  std::memcpy(
+    &position.z, point + message_->fields[findChannelIndex(message_, "z")].offset, sizeof(float));
+  return position;
+}
+
 const std::string PointCloudCommon::message_status_name_ = "Message";  // NOLINT allow std::string
 
 PointCloudCommon::PointCloudCommon(rviz_common::Display * display)
@@ -115,6 +136,8 @@ PointCloudCommon::PointCloudCommon(rviz_common::Display * display)
   style_property_->addOption("Spheres", rviz_rendering::PointCloud::RM_SPHERES);
   style_property_->addOption("Boxes", rviz_rendering::PointCloud::RM_BOXES);
   style_property_->addOption("Tiles", rviz_rendering::PointCloud::RM_TILES);
+  style_property_->addOption(
+    "Depth Fade Points", rviz_rendering::PointCloud::RM_DEPTH_FADE_POINTS);
 
   point_world_size_property_ = new rviz_common::properties::FloatProperty(
     "Size (m)", 0.01f,
@@ -141,6 +164,39 @@ PointCloudCommon::PointCloudCommon(rviz_common::Display * display)
     "Duration, in seconds, to keep the incoming points.  0 means only show the latest points.",
     display_, SLOT(queueRender()));
   decay_time_property_->setMin(0);
+
+  point_stride_property_ = new rviz_common::properties::IntProperty(
+    "Point Stride", 1,
+    "Draw every N-th point only; 1 draws all. Applies to clouds drawn on the GPU (Points, Squares, "
+    "Flat Squares, Spheres, Depth Fade Points) from the next message on.",
+    display_, SLOT(queueRender()));
+  point_stride_property_->setMin(1);
+
+  size_field_property_ = new rviz_common::properties::EditableEnumProperty(
+    "Size Field", "",
+    "Field that scales the size of each point; empty gives all points the same size. "
+    "Applies when the cloud is drawn on the GPU (Points, Squares, Flat Squares, Spheres, "
+    "Depth Fade Points).",
+    display_, SLOT(updateSizeField()), this);
+  size_min_scale_property_ = new rviz_common::properties::FloatProperty(
+    "Min Scale", 0.1f, "Size factor of the points at Min Value.",
+    size_field_property_, SLOT(causeRetransform()), this);
+  size_min_scale_property_->setMin(0);
+  size_max_scale_property_ = new rviz_common::properties::FloatProperty(
+    "Max Scale", 1.0f, "Size factor of the points at Max Value.",
+    size_field_property_, SLOT(causeRetransform()), this);
+  size_max_scale_property_->setMin(0);
+  size_auto_bounds_property_ = new rviz_common::properties::BoolProperty(
+    "Autocompute Value Bounds", true,
+    "Whether Min Value and Max Value follow the field range of each cloud.",
+    size_field_property_, SLOT(updateSizeField()), this);
+  size_min_value_property_ = new rviz_common::properties::FloatProperty(
+    "Min Value", 0.0f, "Field value drawn at Min Scale.",
+    size_field_property_, SLOT(causeRetransform()), this);
+  size_max_value_property_ = new rviz_common::properties::FloatProperty(
+    "Max Value", 1.0f, "Field value drawn at Max Scale.",
+    size_field_property_, SLOT(causeRetransform()), this);
+  updateSizeField();
 
   xyz_transformer_property_ = new rviz_common::properties::EnumProperty(
     "Position Transformer", "",
@@ -240,6 +296,18 @@ void PointCloudCommon::updateAlpha()
   }
 }
 
+void PointCloudCommon::updateSizeField()
+{
+  const bool enabled = !size_field_property_->getStdString().empty();
+  const bool manual = enabled && !size_auto_bounds_property_->getBool();
+  size_min_scale_property_->setHidden(!enabled);
+  size_max_scale_property_->setHidden(!enabled);
+  size_auto_bounds_property_->setHidden(!enabled);
+  size_min_value_property_->setHidden(!manual);
+  size_max_value_property_->setHidden(!manual);
+  causeRetransform();
+}
+
 void PointCloudCommon::updateSelectable()
 {
   bool selectable = selectable_property_->getBool();
@@ -259,8 +327,12 @@ void PointCloudCommon::updateStyle()
     point_world_size_property_->show();
     point_pixel_size_property_->hide();
   }
+  const bool gpu = rviz_rendering::PointCloud::supportsGpuPoints(mode);
   for (auto const & cloud_info : cloud_infos_) {
     cloud_info->cloud_->setRenderMode(mode);
+    if (cloud_info->gpu_ != gpu) {
+      causeRetransform();
+    }
   }
   updateBillboardSize();
 }
@@ -288,6 +360,7 @@ void PointCloudCommon::reset()
   std::unique_lock<std::mutex> lock(new_clouds_mutex_);
   cloud_infos_.clear();
   new_cloud_infos_.clear();
+  spare_cloud_.reset();
 }
 
 void PointCloudCommon::causeRetransform()
@@ -297,8 +370,10 @@ void PointCloudCommon::causeRetransform()
 
 void PointCloudCommon::update(std::chrono::nanoseconds wall_dt, std::chrono::nanoseconds ros_dt)
 {
-  (void) wall_dt;
   (void) ros_dt;
+  if (AutoPointStride::enabled()) {
+    auto_point_stride_.frame(std::chrono::duration<double, std::milli>(wall_dt).count());
+  }
 
   float point_decay_time = decay_time_property_->getFloat();
   rclcpp::Time now = clock_->now();
@@ -338,10 +413,15 @@ void PointCloudCommon::insertNewClouds(float point_decay_time, const rclcpp::Tim
 
       bool per_point_alpha = findChannelIndex(cloud_info->message_, "rgba") != -1;
 
-      cloud_info->cloud_.reset(new rviz_rendering::PointCloud());
+      if (spare_cloud_) {
+        cloud_info->cloud_ = std::move(spare_cloud_);
+        cloud_info->cloud_->clearAndRemoveAllPoints();
+      } else {
+        cloud_info->cloud_.reset(new rviz_rendering::PointCloud());
+      }
       cloud_info->cloud_->setRenderMode(mode);
-      cloud_info->cloud_->addPoints(
-        cloud_info->transformed_points_.begin(), cloud_info->transformed_points_.end());
+      drawCloud(cloud_info);
+      logLatency("cloud", cloud_info->message_->header.stamp);
       cloud_info->cloud_->setAlpha(alpha_property_->getFloat(), per_point_alpha);
       cloud_info->cloud_->setDimensions(size, size, size);
       cloud_info->cloud_->setAutoSize(auto_size_);
@@ -421,6 +501,9 @@ void PointCloudCommon::removeObsoleteCloudInfos()
   auto end = obsolete_cloud_infos_.end();
   while (it != end) {
     if (!(*it)->selection_handler_.get() || !(*it)->selection_handler_->hasSelections()) {
+      if (!spare_cloud_ && it->use_count() == 1 && (*it)->cloud_.use_count() == 1) {
+        spare_cloud_ = std::move((*it)->cloud_);
+      }
       it = obsolete_cloud_infos_.erase(it);
     }
     if (it != end) {
@@ -506,7 +589,8 @@ void PointCloudCommon::updateStatus()
   std::stringstream ss;
   uint64_t total_point_count = 0;
   for (const auto & cloud_info : cloud_infos_) {
-    total_point_count += cloud_info->transformed_points_.size();
+    total_point_count +=
+      static_cast<uint64_t>(cloud_info->message_->width) * cloud_info->message_->height;
   }
   ss << "Showing [" << total_point_count << "] points from [" << cloud_infos_.size() <<
     "] messages";
@@ -585,10 +669,148 @@ void PointCloudCommon::retransform()
 
   for (auto const & cloud_info : cloud_infos_) {
     transformCloud(cloud_info, false);
-    cloud_info->cloud_->clear();
-    cloud_info->cloud_->addPoints(
-      cloud_info->transformed_points_.begin(), cloud_info->transformed_points_.end());
+    drawCloud(cloud_info);
   }
+}
+
+void PointCloudCommon::drawCloud(const CloudInfoPtr & cloud_info)
+{
+  if (!cloud_info->gpu_) {
+    cloud_info->cloud_->clear();
+    cloud_info->cloud_->addPoints(std::move(cloud_info->transformed_points_));
+    return;
+  }
+  if (cloud_info->cloud_->usesGpuPoints()) {
+    cloud_info->cloud_->setGpuColor(cloud_info->gpu_color_);
+    cloud_info->cloud_->setGpuSize(cloud_info->gpu_size_);
+    return;
+  }
+  const auto & message = cloud_info->message_;
+  cloud_info->cloud_->setGpuPoints(
+    std::shared_ptr<const uint8_t>(message, message->data.data()),
+    message->width * message->height, cloud_info->gpu_layout_, cloud_info->gpu_color_,
+    cloud_info->gpu_size_);
+}
+
+rviz_rendering::PointCloud::GpuSize PointCloudCommon::gpuSize(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud, bool gpu)
+{
+  V_string fields;
+  for (const auto & field : cloud->fields) {
+    if (!field.name.empty()) {
+      fields.push_back(field.name);
+    }
+  }
+  std::sort(fields.begin(), fields.end());
+  if (fields != size_fields_) {
+    size_field_property_->clearOptions();
+    size_field_property_->addOptionStd("");
+    for (const auto & field : fields) {
+      size_field_property_->addOptionStd(field);
+    }
+    size_fields_ = fields;
+  }
+
+  using GpuColor = rviz_rendering::PointCloud::GpuColor;
+  rviz_rendering::PointCloud::GpuSize size;
+  const std::string name = size_field_property_->getStdString();
+  if (name.empty()) {
+    display_->deleteStatusStd("Size Field");
+    return size;
+  }
+  const int32_t index = findChannelIndex(cloud, name);
+  if (index == -1) {
+    display_->setStatusStd(
+      rviz_common::properties::StatusProperty::Warn, "Size Field", "No field '" + name + "'");
+    return size;
+  }
+  switch (cloud->fields[index].datatype) {
+    case sensor_msgs::msg::PointField::FLOAT32:
+      size.field_type = GpuColor::FLOAT32;
+      break;
+    case sensor_msgs::msg::PointField::INT8:
+    case sensor_msgs::msg::PointField::UINT8:
+      size.field_type = GpuColor::UINT8;
+      break;
+    case sensor_msgs::msg::PointField::INT16:
+    case sensor_msgs::msg::PointField::UINT16:
+      size.field_type = GpuColor::UINT16;
+      break;
+    case sensor_msgs::msg::PointField::INT32:
+    case sensor_msgs::msg::PointField::UINT32:
+      size.field_type = GpuColor::UINT32;
+      break;
+    default:
+      display_->setStatusStd(
+        rviz_common::properties::StatusProperty::Warn, "Size Field",
+        "Field '" + name + "' is float64, which the GPU renderer does not read");
+      return size;
+  }
+  if (!gpu) {
+    display_->setStatusStd(
+      rviz_common::properties::StatusProperty::Warn, "Size Field",
+      "Not applied: this cloud is not drawn on the GPU");
+    return size;
+  }
+  display_->deleteStatusStd("Size Field");
+
+  float min_value;
+  float max_value;
+  if (size_auto_bounds_property_->getBool()) {
+    fieldRange(*cloud, index, !cloud->is_dense, min_value, max_value);
+    size_min_value_property_->setFloat(min_value);
+    size_max_value_property_->setFloat(max_value);
+  } else {
+    min_value = size_min_value_property_->getFloat();
+    max_value = size_max_value_property_->getFloat();
+  }
+  size.enabled = true;
+  size.field_offset = cloud->fields[index].offset;
+  size.min_value = min_value;
+  size.value_range = max_value - min_value;
+  size.min_scale = size_min_scale_property_->getFloat();
+  size.max_scale = size_max_scale_property_->getFloat();
+  return size;
+}
+
+bool PointCloudCommon::gpuPathFor(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud,
+  const PointCloudTransformerPtr & xyz_trans, const PointCloudTransformerPtr & color_trans,
+  rviz_rendering::PointCloud::GpuLayout & layout)
+{
+  auto mode = static_cast<rviz_rendering::PointCloud::RenderMode>(style_property_->getOptionInt());
+  if (!dynamic_cast<XYZPCTransformer *>(xyz_trans.get()) ||
+    !dynamic_cast<GpuColorTransformer *>(color_trans.get()) ||
+    !rviz_rendering::PointCloud::supportsGpuPoints(mode))
+  {
+    return false;
+  }
+  uint32_t offsets[3];
+  const char * names[3] = {"x", "y", "z"};
+  for (int i = 0; i < 3; ++i) {
+    const int32_t index = findChannelIndex(cloud, names[i]);
+    if (index == -1 || cloud->fields[index].datatype != sensor_msgs::msg::PointField::FLOAT32 ||
+      cloud->fields[index].offset + sizeof(float) > cloud->point_step)
+    {
+      return false;
+    }
+    offsets[i] = cloud->fields[index].offset;
+  }
+  layout.point_step = cloud->point_step;
+  layout.x_offset = offsets[0];
+  layout.y_offset = offsets[1];
+  layout.z_offset = offsets[2];
+  layout.dense = cloud->is_dense;
+  layout.stride = std::max(
+    static_cast<uint32_t>(point_stride_property_->getInt()), auto_point_stride_.stride());
+  return true;
+}
+
+bool PointCloudCommon::drawsOnGpu(const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud)
+{
+  std::unique_lock<std::recursive_mutex> lock(transformers_mutex_);
+  rviz_rendering::PointCloud::GpuLayout layout;
+  return gpuPathFor(cloud, getXYZTransformer(cloud), getColorTransformer(cloud), layout);
 }
 
 bool PointCloudCommon::transformCloud(const CloudInfoPtr & cloud_info, bool update_transformers)
@@ -610,15 +832,13 @@ bool PointCloudCommon::transformCloud(const CloudInfoPtr & cloud_info, bool upda
   V_PointCloudPoint & cloud_points = cloud_info->transformed_points_;
   cloud_points.clear();
 
-  size_t size = cloud_info->message_->width * cloud_info->message_->height;
-  rviz_rendering::PointCloud::Point default_pt = {Ogre::Vector3::ZERO, Ogre::ColourValue(1, 1, 1)};
-  cloud_points.resize(size, default_pt);
-
   if (!transformPoints(cloud_info, cloud_points, update_transformers)) {
     return false;
   }
 
-  setProblematicPointsToInfinity(cloud_points);
+  if (!cloud_info->gpu_) {
+    setProblematicPointsToInfinity(cloud_points);
+  }
   return true;
 }
 
@@ -657,6 +877,19 @@ bool PointCloudCommon::transformPoints(
       rviz_common::properties::StatusProperty::Error, message_status_name_, status);
     return false;
   }
+
+  cloud_info->gpu_ =
+    gpuPathFor(cloud_info->message_, xyz_trans, color_trans, cloud_info->gpu_layout_) &&
+    dynamic_cast<GpuColorTransformer *>(color_trans.get())->gpuColor(
+    cloud_info->message_, transform, cloud_info->gpu_color_);
+  cloud_info->gpu_size_ = gpuSize(cloud_info->message_, cloud_info->gpu_);
+  if (cloud_info->gpu_) {
+    return true;
+  }
+
+  size_t size = cloud_info->message_->width * cloud_info->message_->height;
+  rviz_rendering::PointCloud::Point default_pt = {Ogre::Vector3::ZERO, Ogre::ColourValue(1, 1, 1)};
+  cloud_points.resize(size, default_pt);
 
   xyz_trans->transform(
     cloud_info->message_, PointCloudTransformer::Support_XYZ, transform, cloud_points);

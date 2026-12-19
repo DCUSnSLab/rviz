@@ -76,7 +76,10 @@ void PointCloud2Display::processMessage(const sensor_msgs::msg::PointCloud2::Con
     return;
   }
 
-  point_cloud_common_->addMessage(filterOutInvalidPoints(cloud));
+  // The GPU path skips non-finite points in the shader and keeps the message indices.
+  point_cloud_common_->addMessage(
+    cloud->is_dense || point_cloud_common_->drawsOnGpu(cloud) ?
+    cloud : filterOutInvalidPoints(cloud));
 }
 
 bool PointCloud2Display::hasXYZChannels(

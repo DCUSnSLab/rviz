@@ -29,6 +29,8 @@
 
 
 #include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <string>
 
 #include "rviz_default_plugins/displays/pointcloud/transformers/intensity_pc_transformer.hpp"
@@ -49,6 +51,80 @@ uint8_t IntensityPCTransformer::score(const sensor_msgs::msg::PointCloud2::Const
   return 255;
 }
 
+int32_t IntensityPCTransformer::channelIndex(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud)
+{
+  int32_t index = findChannelIndex(cloud, channel_name_property_->getStdString());
+  if (index == -1 && channel_name_property_->getStdString() == "intensity") {
+    index = findChannelIndex(cloud, "intensities");
+  }
+  return index;
+}
+
+void IntensityPCTransformer::valueRange(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud, int32_t index,
+  bool skip_invalid_positions, float & min_intensity, float & diff_intensity)
+{
+  float max_intensity;
+  if (auto_compute_intensity_bounds_property_->getBool()) {
+    // The CPU path gets clouds without invalid points; the GPU path skips them in the shader.
+    fieldRange(*cloud, index, skip_invalid_positions, min_intensity, max_intensity);
+    min_intensity_property_->setFloat(min_intensity);
+    max_intensity_property_->setFloat(max_intensity);
+  } else {
+    min_intensity = min_intensity_property_->getFloat();
+    max_intensity = max_intensity_property_->getFloat();
+  }
+  diff_intensity = max_intensity - min_intensity;
+  if (diff_intensity == 0) {
+    // If min and max are equal, set the diff to something huge so
+    // when we divide by it, we effectively get zero.  That way the
+    // point cloud coloring will be predictably uniform when min and
+    // max are equal.
+    diff_intensity = 1e20f;
+  }
+}
+
+bool IntensityPCTransformer::gpuColor(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud,
+  const Ogre::Matrix4 & transform,
+  rviz_rendering::PointCloud::GpuColor & color)
+{
+  (void) transform;
+  const int32_t index = channelIndex(cloud);
+  if (index == -1) {
+    return false;
+  }
+  using GpuColor = rviz_rendering::PointCloud::GpuColor;
+  switch (cloud->fields[index].datatype) {
+    case sensor_msgs::msg::PointField::FLOAT32:
+      color.field_type = GpuColor::FLOAT32;
+      break;
+    case sensor_msgs::msg::PointField::INT8:
+    case sensor_msgs::msg::PointField::UINT8:
+      color.field_type = GpuColor::UINT8;
+      break;
+    case sensor_msgs::msg::PointField::INT16:
+    case sensor_msgs::msg::PointField::UINT16:
+      color.field_type = GpuColor::UINT16;
+      break;
+    case sensor_msgs::msg::PointField::INT32:
+    case sensor_msgs::msg::PointField::UINT32:
+      color.field_type = GpuColor::UINT32;
+      break;
+    default:
+      return false;
+  }
+  color.source = GpuColor::FIELD;
+  color.field_offset = cloud->fields[index].offset;
+  valueRange(cloud, index, !cloud->is_dense, color.min_value, color.value_range);
+  color.rainbow = use_rainbow_property_->getBool();
+  color.invert = invert_rainbow_property_->getBool();
+  color.min_color = min_color_property_->getOgreColor();
+  color.max_color = max_color_property_->getOgreColor();
+  return true;
+}
+
 bool IntensityPCTransformer::transform(
   const sensor_msgs::msg::PointCloud2::ConstSharedPtr & cloud,
   uint32_t mask,
@@ -60,17 +136,9 @@ bool IntensityPCTransformer::transform(
     return false;
   }
 
-  int32_t index = findChannelIndex(cloud, channel_name_property_->getStdString());
-
+  const int32_t index = channelIndex(cloud);
   if (index == -1) {
-    if (channel_name_property_->getStdString() == "intensity") {
-      index = findChannelIndex(cloud, "intensities");
-      if (index == -1) {
-        return false;
-      }
-    } else {
-      return false;
-    }
+    return false;
   }
 
   const uint32_t offset = cloud->fields[index].offset;
@@ -78,55 +146,36 @@ bool IntensityPCTransformer::transform(
   const uint32_t point_step = cloud->point_step;
   const uint32_t num_points = cloud->width * cloud->height;
 
-  float min_intensity = 999999.0f;
-  float max_intensity = -999999.0f;
-  if (auto_compute_intensity_bounds_property_->getBool()) {
-    for (uint32_t i = 0; i < num_points; ++i) {
-      float val = valueFromCloud<float>(cloud, offset, type, point_step, i);
-      min_intensity = std::min(val, min_intensity);
-      max_intensity = std::max(val, max_intensity);
-    }
-
-    min_intensity = std::max(-999999.0f, min_intensity);
-    max_intensity = std::min(999999.0f, max_intensity);
-    min_intensity_property_->setFloat(min_intensity);
-    max_intensity_property_->setFloat(max_intensity);
-  } else {
-    min_intensity = min_intensity_property_->getFloat();
-    max_intensity = max_intensity_property_->getFloat();
-  }
-  float diff_intensity = max_intensity - min_intensity;
-  if (diff_intensity == 0) {
-    // If min and max are equal, set the diff to something huge so
-    // when we divide by it, we effectively get zero.  That way the
-    // point cloud coloring will be predictably uniform when min and
-    // max are equal.
-    diff_intensity = 1e20f;
-  }
+  float min_intensity;
+  float diff_intensity;
+  valueRange(cloud, index, false, min_intensity, diff_intensity);
   Ogre::ColourValue max_color = max_color_property_->getOgreColor();
   Ogre::ColourValue min_color = min_color_property_->getOgreColor();
 
   if (use_rainbow_property_->getBool()) {
-    for (uint32_t i = 0; i < num_points; ++i) {
-      float val = valueFromCloud<float>(cloud, offset, type, point_step, i);
-      float value = 1.0f - (val - min_intensity) / diff_intensity;
-      if (invert_rainbow_property_->getBool()) {
-        value = 1.0f - value;
-      }
-      getRainbowColor(value, points_out[i].color);
-    }
+    const bool invert = invert_rainbow_property_->getBool();
+    forEachValue(
+      *cloud, offset, type, point_step, num_points,
+      [&](uint32_t i, float val) {
+        float value = 1.0f - (val - min_intensity) / diff_intensity;
+        if (invert) {
+          value = 1.0f - value;
+        }
+        getRainbowColor(value, points_out[i].color);
+      });
   } else {
-    for (uint32_t i = 0; i < num_points; ++i) {
-      float val = valueFromCloud<float>(cloud, offset, type, point_step, i);
-      float normalized_intensity = (val - min_intensity) / diff_intensity;
-      normalized_intensity = std::min(1.0f, std::max(0.0f, normalized_intensity));
-      points_out[i].color.r = max_color.r * normalized_intensity + min_color.r *
+    forEachValue(
+      *cloud, offset, type, point_step, num_points,
+      [&](uint32_t i, float val) {
+        float normalized_intensity = (val - min_intensity) / diff_intensity;
+        normalized_intensity = std::min(1.0f, std::max(0.0f, normalized_intensity));
+        points_out[i].color.r = max_color.r * normalized_intensity + min_color.r *
         (1.0f - normalized_intensity);
-      points_out[i].color.g = max_color.g * normalized_intensity + min_color.g *
+        points_out[i].color.g = max_color.g * normalized_intensity + min_color.g *
         (1.0f - normalized_intensity);
-      points_out[i].color.b = max_color.b * normalized_intensity + min_color.b *
+        points_out[i].color.b = max_color.b * normalized_intensity + min_color.b *
         (1.0f - normalized_intensity);
-    }
+      });
   }
 
   return true;
