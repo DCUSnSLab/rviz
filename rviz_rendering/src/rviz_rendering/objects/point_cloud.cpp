@@ -1307,7 +1307,8 @@ std::vector<PointCloud::Point> PointCloud::decodeGpuPoints() const
     std::memcpy(&point.position.y, record + gpu_layout_.y_offset, sizeof(float));
     std::memcpy(&point.position.z, record + gpu_layout_.z_offset, sizeof(float));
     point.color = gpu_color_.colorOf(record, point.position);
-    record += static_cast<size_t>(gpu_layout_.point_step) * std::max<uint32_t>(1, gpu_layout_.stride);
+    record += static_cast<size_t>(gpu_layout_.point_step) *
+      std::max<uint32_t>(1, gpu_layout_.stride);
   }
   return points;
 }

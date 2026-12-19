@@ -73,7 +73,8 @@ using namespace ::testing;  // NOLINT
 
 #ifdef RVIZ_TEST_GEOMETRY_SHADERS
 // The option is read once, at the first material load.
-[[maybe_unused]] static const bool geometry_shaders_on = setenv("RVIZ_POINT_CLOUD_GEOMETRY_SHADER", "1", 1) == 0;
+[[maybe_unused]] static const bool geometry_shaders_on =
+  setenv("RVIZ_POINT_CLOUD_GEOMETRY_SHADER", "1", 1) == 0;
 #endif
 
 static const char * const point_material_pattern = "^PointCloudMaterial\\d+Point$";
