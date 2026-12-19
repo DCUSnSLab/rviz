@@ -94,6 +94,7 @@ add_library(rviz_rendering SHARED
   src/rviz_rendering/render_system.cpp
   src/rviz_rendering/render_window.cpp
   src/rviz_rendering/resource_config.cpp
+  src/rviz_rendering/software_renderer.cpp
   src/rviz_rendering/mesh_loader_helpers/assimp_loader.cpp
   src/rviz_rendering/string_helper.cpp
   src/rviz_rendering/objects/arrow.cpp
@@ -200,6 +201,8 @@ if(BUILD_TESTING)
     target_link_libraries(string_helper_test rviz_rendering)
   endif()
 
+  ament_add_gmock(software_renderer_test test/rviz_rendering/software_renderer_test.cpp)
+
   ament_add_gmock(point_cloud_test_target
     test/rviz_rendering/objects/point_cloud_test.cpp
     ${SKIP_DISPLAY_TESTS})
@@ -209,6 +212,21 @@ if(BUILD_TESTING)
       rviz_rendering
       rviz_rendering_test_utils
       Qt${QT_VERSION_MAJOR}::Widgets  # explicitly do this for include directories (not necessary for external use)
+    )
+  endif()
+
+  # The same tests with RVIZ_POINT_CLOUD_GEOMETRY_SHADER=1, plus the geometry shader tests.
+  ament_add_gmock(point_cloud_geometry_shader_test_target
+    test/rviz_rendering/objects/point_cloud_test.cpp
+    ${SKIP_DISPLAY_TESTS})
+  if(TARGET point_cloud_geometry_shader_test_target)
+    target_compile_definitions(point_cloud_geometry_shader_test_target
+      PRIVATE RVIZ_TEST_GEOMETRY_SHADERS)
+    target_link_libraries(point_cloud_geometry_shader_test_target
+      rviz_ogre_vendor::OgreMain
+      rviz_rendering
+      rviz_rendering_test_utils
+      Qt${QT_VERSION_MAJOR}::Widgets
     )
   endif()
 

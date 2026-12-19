@@ -67,6 +67,18 @@ namespace rviz_rendering
 {
 
 /**
+ * \brief Load a point cloud material, keeping its geometry shader (gp) techniques only if
+ * all of them can be used.
+ *
+ * Ogre picks the technique of each scheme (default, Depth, Pick, Pick1) on its own, but they
+ * all draw the same vertex buffer, laid out for either the gp or the nogp techniques. So the
+ * gp techniques are removed if glsl_version is below 150 (before they are compiled), or if
+ * any of them is not supported.
+ */
+RVIZ_RENDERING_PUBLIC
+void loadPointCloudMaterial(const Ogre::MaterialPtr & material, int glsl_version);
+
+/**
  * \class PointCloud
  * \brief A visual representation of a set of points.
  *
@@ -91,6 +103,7 @@ public:
     RM_SPHERES,
     RM_TILES,
     RM_BOXES,
+    RM_DEPTH_FADE_POINTS,
   };
 
   RVIZ_RENDERING_PUBLIC
@@ -137,17 +150,91 @@ public:
     std::vector<Point>::iterator start_iterator,
     std::vector<Point>::iterator end_iterator);
 
-  /**
-   * \brief Add points to this point cloud, taking ownership of the vector
-   *
-   * Equivalent to the iterator overload, but avoids copying the points when the caller has no
-   * further use for them.  When this cloud is still empty - the usual case, since callers clear
-   * it first - the vector's buffer is taken over as is.
-   *
-   * \param points The points to add.  Left in a valid but unspecified state.
-   */
+  /// Same as addPoints(begin, end), but takes the vector instead of copying it.
   RVIZ_RENDERING_PUBLIC
   void addPoints(std::vector<Point> && points);
+
+  /// How the vertex shader colors points uploaded with setGpuPoints().
+  struct GpuColor
+  {
+    enum Source : uint8_t {FLAT, FIELD, AXIS, RGB, RGBA};
+    enum FieldType : uint8_t {FLOAT32, UINT8, UINT16, UINT32};
+
+    Source source = FLAT;
+    FieldType field_type = FLOAT32;
+    uint32_t field_offset = 0;
+    /// FIELD and AXIS: t = (value - min_value) / value_range picks a rainbow color
+    /// (from 1 - t, or from 1 - (1 - t) when invert is set) or blends min_color into max_color.
+    float min_value = 0.0f;
+    float value_range = 1.0f;
+    bool rainbow = true;
+    bool invert = false;
+    /// AXIS: value = axis.xyz . position + axis.w
+    Ogre::Vector4 axis = Ogre::Vector4(0.0f, 0.0f, 1.0f, 0.0f);
+    /// FLAT draws min_color.
+    Ogre::ColourValue min_color = Ogre::ColourValue::White;
+    Ogre::ColourValue max_color = Ogre::ColourValue::White;
+
+    /// CPU reference of the shader color for one point record, before byte rounding.
+    RVIZ_RENDERING_PUBLIC
+    Ogre::ColourValue colorOf(const uint8_t * record, const Ogre::Vector3 & position) const;
+  };
+
+  /// Scales each point's size by a field: size * (min_scale + t * (max_scale - min_scale)),
+  /// t = clamp((value - min_value) / value_range, 0, 1).
+  struct GpuSize
+  {
+    bool enabled = false;
+    GpuColor::FieldType field_type = GpuColor::FLOAT32;
+    uint32_t field_offset = 0;
+    float min_value = 0.0f;
+    float value_range = 1.0f;
+    float min_scale = 1.0f;
+    float max_scale = 1.0f;
+  };
+
+  /// Byte layout of one point record, as in sensor_msgs/PointCloud2 (x, y, z are float32).
+  struct GpuLayout
+  {
+    uint32_t point_step = 0;
+    uint32_t x_offset = 0;
+    uint32_t y_offset = 4;
+    uint32_t z_offset = 8;
+    /// When false, points with a non-finite coordinate are not drawn.
+    bool dense = true;
+    /// Draw every stride-th point only (1 draws all). The GPU reads the records with this stride.
+    uint32_t stride = 1;
+  };
+
+  /// Whether setGpuPoints() can draw the given render mode with this render system.
+  RVIZ_RENDERING_PUBLIC
+  static bool supportsGpuPoints(RenderMode mode);
+
+  /**
+   * \brief Replaces the points with num_points raw records, uploaded as they are to the GPU.
+   *
+   * Positions and colors are decoded in the vertex shader. data is kept (not copied) for
+   * getPoints() until clear() or the next call.
+   */
+  RVIZ_RENDERING_PUBLIC
+  void setGpuPoints(
+    std::shared_ptr<const uint8_t> data, uint32_t num_points,
+    const GpuLayout & layout, const GpuColor & color);
+
+  /// Same as setGpuPoints(data, num_points, layout, color), with point sizes scaled by a field.
+  RVIZ_RENDERING_PUBLIC
+  void setGpuPoints(
+    std::shared_ptr<const uint8_t> data, uint32_t num_points,
+    const GpuLayout & layout, const GpuColor & color, const GpuSize & size);
+
+  RVIZ_RENDERING_PUBLIC
+  void setGpuColor(const GpuColor & color);
+
+  RVIZ_RENDERING_PUBLIC
+  void setGpuSize(const GpuSize & size);
+
+  RVIZ_RENDERING_PUBLIC
+  bool usesGpuPoints() const {return gpu_data_ != nullptr;}
 
   /**
    * \brief Remove a number of points from this point cloud
@@ -278,6 +365,11 @@ private:
     Ogre::RenderOperation::OperationType
     operation_type);
 
+  PointCloudRenderablePtr reuseSpareRenderable(
+    uint32_t num_vertices, Ogre::RenderOperation::OperationType operation_type);
+
+  void initializeRenderable(const PointCloudRenderablePtr & rend);
+
   RVIZ_RENDERING_PUBLIC
   void regenerateAll();
 
@@ -294,7 +386,7 @@ private:
   Ogre::RenderOperation::OperationType getRenderOperationType() const;
 
   RVIZ_RENDERING_PUBLIC
-  void finishRenderable(RenderableInternals internals, uint32_t vertex_count_of_renderable);
+  void finishRenderable(const RenderableInternals & internals, uint32_t vertex_count_of_renderable);
 
   RVIZ_RENDERING_PUBLIC
   uint32_t getColorForPoint(
@@ -302,12 +394,19 @@ private:
     std::vector<PointCloud::Point>::iterator point) const;
 
   RVIZ_RENDERING_PUBLIC
-  RenderableInternals addPointToHardwareBuffer(
-    RenderableInternals internals,
-    std::vector<PointCloud::Point>::iterator point, uint32_t current_point);
+  void addPointToHardwareBuffer(
+    RenderableInternals & internals,
+    std::vector<PointCloud::Point>::iterator point, uint32_t current_point,
+    uint32_t vertices_per_point, const float * vertices, bool write_vertex_offsets) const;
 
-  /// Build the renderables for the points appended to #points_ at or after \a offset.
-  void createRenderablesForPointsFrom(size_t offset);
+  void fillHardwareBuffers(uint32_t first_point);
+  void createGpuMaterials();
+  Ogre::MaterialPtr getGpuMaterial(RenderMode mode);
+  void rebuildGpuRenderable();
+  void applyGpuColor();
+  void applyGpuSize();
+  Ogre::HardwareVertexBufferSharedPtr gpuTemplate(RenderMode mode);
+  std::vector<Point> decodeGpuPoints() const;
 
   Ogre::AxisAlignedBox bounding_box_;       ///< The bounding box of this point cloud
 
@@ -327,15 +426,32 @@ private:
   Ogre::MaterialPtr sphere_material_;
   Ogre::MaterialPtr tile_material_;
   Ogre::MaterialPtr box_material_;
+  Ogre::MaterialPtr depth_fade_point_material_;
   Ogre::MaterialPtr current_material_;
   float alpha_;
 
   bool color_by_index_;
 
   PointCloudRenderableQueue renderables_;
+  PointCloudRenderableQueue spare_renderables_;
 
   bool current_mode_supports_geometry_shader_;
   Ogre::ColourValue pick_color_;
+  bool per_point_alpha_ = false;
+
+  std::shared_ptr<const uint8_t> gpu_data_;
+  GpuLayout gpu_layout_;
+  GpuColor gpu_color_;
+  GpuSize gpu_size_;
+  Ogre::HardwareVertexBufferSharedPtr gpu_buffer_;
+  Ogre::HardwareVertexBufferSharedPtr gpu_quad_template_;
+  Ogre::HardwareVertexBufferSharedPtr gpu_triangle_template_;
+  PointCloudRenderablePtr gpu_renderable_;
+  Ogre::MaterialPtr gpu_point_material_;
+  Ogre::MaterialPtr gpu_square_material_;
+  Ogre::MaterialPtr gpu_flat_square_material_;
+  Ogre::MaterialPtr gpu_sphere_material_;
+  Ogre::MaterialPtr gpu_depth_fade_point_material_;
 
   static Ogre::String sm_Type;              ///< The "renderable type" used by Ogre
 };

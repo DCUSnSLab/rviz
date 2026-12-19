@@ -51,6 +51,7 @@
 #include "rviz_rendering/logging.hpp"
 #include "rviz_rendering/resource_config.hpp"
 
+#include "software_renderer.hpp"
 #include "string_helper.hpp"
 
 namespace rviz_rendering
@@ -363,6 +364,13 @@ RenderSystem::setupResources()
     rviz_path + "/ogre_media/materials/glsl120/include", "FileSystem", "rviz_rendering");
   Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
     rviz_path + "/ogre_media/materials/glsl120/nogp", "FileSystem", "rviz_rendering");
+  // Geometry shaders used by the point cloud materials when the driver supports them.
+  // Only parsed here; PointCloud drops the techniques using them below GLSL 1.50, before
+  // they are compiled.
+  Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
+    rviz_path + "/ogre_media/materials/glsl150", "FileSystem", "rviz_rendering");
+  Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
+    rviz_path + "/ogre_media/materials/glsl150/include", "FileSystem", "rviz_rendering");
   // Add resources that depend on a specific glsl version.
   // Unfortunately, Ogre doesn't have a notion of glsl versions so we can't go
   // the 'official' way of defining multiple schemes per material and let Ogre
@@ -370,6 +378,18 @@ RenderSystem::setupResources()
   if (getGlslVersion() >= 120) {
     Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
       rviz_path + "/ogre_media/materials/scripts120", "FileSystem", "rviz_rendering");
+    const std::string renderer_name =
+      ogre_root_->getRenderSystem()->getCapabilities()->getDeviceName();
+    if (getGlslVersion() >= 130 && isSoftwareRenderer(renderer_name)) {
+      RVIZ_RENDERING_LOG_INFO_STREAM(
+        "Software renderer '" << renderer_name <<
+          "': point clouds and images are converted on the CPU instead of in shaders.");
+    } else if (getGlslVersion() >= 130) {
+      Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
+        rviz_path + "/ogre_media/materials/glsl130", "FileSystem", "rviz_rendering");
+      Ogre::ResourceGroupManager::getSingleton().addResourceLocation(
+        rviz_path + "/ogre_media/materials/scripts130", "FileSystem", "rviz_rendering");
+    }
   } else {
     std::string s =
       "Your graphics driver does not support OpenGL 2.1. "
