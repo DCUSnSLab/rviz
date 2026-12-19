@@ -27,6 +27,8 @@
 // ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
 // POSSIBILITY OF SUCH DAMAGE.
 
+#include <unistd.h>
+
 #include <gmock/gmock.h>
 
 #include <chrono>
@@ -49,7 +51,10 @@ class GuiDispatchExecutorTest : public Test
 protected:
   void SetUp() override
   {
-    rclcpp::init(0, nullptr);
+    // Graph changes of other nodes in the domain would count as pending work.
+    rclcpp::InitOptions options;
+    options.set_domain_id(1 + getpid() % 100);
+    rclcpp::init(0, nullptr, options);
     node_ = std::make_shared<rclcpp::Node>(
       "gui_dispatch_executor_test",
       rclcpp::NodeOptions().start_parameter_event_publisher(false).start_parameter_services(false));
