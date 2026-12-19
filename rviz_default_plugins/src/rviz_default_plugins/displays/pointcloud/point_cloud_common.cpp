@@ -28,7 +28,6 @@
  */
 
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_common.hpp"
-#include "rviz_default_plugins/displays/latency_log.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -43,6 +42,7 @@
 
 #include "rclcpp/clock.hpp"
 
+#include "rviz_default_plugins/displays/latency_log.hpp"
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_to_point_cloud2.hpp"
 #include "rviz_default_plugins/displays/pointcloud/point_cloud_helpers.hpp"
 #include "rviz_default_plugins/displays/pointcloud/transformers/xyz_pc_transformer.hpp"

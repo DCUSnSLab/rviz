@@ -30,8 +30,6 @@
  */
 
 #include "rviz_default_plugins/displays/camera/camera_display.hpp"
-#include "../image/hidden_panel.hpp"
-#include "../image/image_downsample_property.hpp"
 
 #include <memory>
 #include <string>
@@ -71,6 +69,9 @@
 
 #include "rviz_default_plugins/displays/image/get_transport_from_topic.hpp"
 #include "rviz_default_plugins/displays/image/ros_image_texture.hpp"
+
+#include "../image/hidden_panel.hpp"
+#include "../image/image_downsample_property.hpp"
 
 namespace rviz_default_plugins
 {

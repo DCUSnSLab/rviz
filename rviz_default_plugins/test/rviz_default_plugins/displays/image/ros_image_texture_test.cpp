@@ -422,9 +422,9 @@ TEST_F(RosImageTextureTestFixture, downsampling_leaves_off_small_and_16_bit_imag
     size_t bytes;
   };
   for (const Case & c : {
-      Case{ROSImageTextureIface::Downsample::OFF, 2, enc::RGB8, rgb.data(), rgb.size()},
-      Case{ROSImageTextureIface::Downsample::BOX, 5, enc::RGB8, rgb.data(), rgb.size()},
-      Case{ROSImageTextureIface::Downsample::BOX, 2, enc::MONO16, deep.data(), deep.size() * 2}})
+    Case{ROSImageTextureIface::Downsample::OFF, 2, enc::RGB8, rgb.data(), rgb.size()},
+    Case{ROSImageTextureIface::Downsample::BOX, 5, enc::RGB8, rgb.data(), rgb.size()},
+    Case{ROSImageTextureIface::Downsample::BOX, 2, enc::MONO16, deep.data(), deep.size() * 2}})
   {
     ROSImageTexture texture;
     texture.setDownsample(c.mode, c.max_width, 0);
