@@ -69,6 +69,11 @@
 #include "rviz_rendering/material_manager.hpp"
 #include "rviz_rendering/render_window.hpp"
 #include "sensor_msgs/image_encodings.hpp"
+
+#include "hidden_panel.hpp"
+#include "image_downsample_property.hpp"
+#include "rviz_default_plugins/displays/latency_log.hpp"
+
 namespace rviz_default_plugins
 {
 namespace displays
@@ -116,7 +121,19 @@ ImageDisplay::ImageDisplay(std::unique_ptr<ROSImageTextureIface> texture)
     "Median window", 5, "Window size for median filter used for computing min/max.", this,
     SLOT(updateNormalizeOptions()));
 
+  linear_input_property_ = new rviz_common::properties::BoolProperty(
+    "Linear input", false,
+    "Treat pixel values as linear light and apply sRGB encoding before display. "
+    "Use this for sources that output linear-response images, "
+    "which would otherwise appear too dark on a standard display. "
+    "This option only affects Bayer-encoded images.",
+    this, SLOT(updateLinearInput()));
+  linear_input_property_->setHidden(true);
+
+  downsample_property_ = std::make_unique<ImageDownsampleProperty>(this);
+
   got_float_image_ = false;
+  got_bayer_image_ = false;
 }
 
 // Need to override this method because of the new type RosTopicMultiTypeProperty
@@ -131,6 +148,7 @@ void ImageDisplay::onInitialize()
   _RosTopicDisplay::onInitialize();
   subscription_ = std::make_shared<image_transport::SubscriberFilter>();
   updateNormalizeOptions();
+  updateLinearInput();
   setupScreenRectangle();
   setupRenderPanel();
 
@@ -308,6 +326,11 @@ void ImageDisplay::unsubscribe()
   }
 }
 
+void ImageDisplay::updateLinearInput()
+{
+  texture_->setLinearInput(linear_input_property_->getBool());
+}
+
 void ImageDisplay::updateNormalizeOptions()
 {
   if (got_float_image_) {
@@ -333,10 +356,18 @@ void ImageDisplay::clear() {texture_->clear();}
 
 void ImageDisplay::update(std::chrono::nanoseconds wall_dt, std::chrono::nanoseconds ros_dt)
 {
-  (void)wall_dt;
-  (void)ros_dt;
+  (void) wall_dt;
+  (void) ros_dt;
+  if (skipHiddenPanel(*render_panel_)) {
+    return;
+  }
   try {
-    texture_->update();
+    downsample_property_->apply(*texture_, *render_panel_);
+    if (texture_->update()) {
+      if (auto image = texture_->getImage()) {
+        logLatency("image", image->header.stamp);
+      }
+    }
 
     // make sure the aspect ratio of the image is preserved
     float win_width = render_panel_->width();
@@ -376,11 +407,18 @@ void ImageDisplay::processMessage(sensor_msgs::msg::Image::ConstSharedPtr msg)
     msg->encoding == sensor_msgs::image_encodings::TYPE_32FC1 ||
     msg->encoding == sensor_msgs::image_encodings::TYPE_16UC1 ||
     msg->encoding == sensor_msgs::image_encodings::TYPE_16SC1 ||
-    msg->encoding == sensor_msgs::image_encodings::MONO16;
+    msg->encoding == sensor_msgs::image_encodings::MONO16 ||
+    (sensor_msgs::image_encodings::isBayer(msg->encoding) &&
+    sensor_msgs::image_encodings::bitDepth(msg->encoding) == 16);
 
   if (got_float_image != got_float_image_) {
     got_float_image_ = got_float_image;
     updateNormalizeOptions();
+  }
+  const bool got_bayer_image = sensor_msgs::image_encodings::isBayer(msg->encoding);
+  if (got_bayer_image != got_bayer_image_) {
+    got_bayer_image_ = got_bayer_image;
+    linear_input_property_->setHidden(!got_bayer_image);
   }
   texture_->addMessage(msg);
 }

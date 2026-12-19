@@ -31,6 +31,8 @@
 
 
 #include "rviz_default_plugins/displays/camera/camera_display.hpp"
+#include "../image/hidden_panel.hpp"
+#include "../image/image_downsample_property.hpp"
 
 #include <memory>
 #include <string>
@@ -126,6 +128,7 @@ CameraDisplay::CameraDisplay()
   caminfo_ok_(false),
   force_render_(false)
 {
+  downsample_property_ = std::make_unique<ImageDownsampleProperty>(this);
   image_position_property_ = new rviz_common::properties::EnumProperty(
     "Image Rendering", BOTH,
     "Render the image behind all other geometry or overlay it on top, or both.",
@@ -431,7 +434,11 @@ void CameraDisplay::update(std::chrono::nanoseconds wall_dt, std::chrono::nanose
 {
   (void) wall_dt;
   (void) ros_dt;
+  if (skipHiddenPanel(*render_panel_)) {
+    return;
+  }
   try {
+    downsample_property_->apply(*texture_, *render_panel_);
     if (texture_->update() || force_render_) {
       caminfo_ok_ = updateCamera();
       force_render_ = false;

@@ -31,6 +31,8 @@
 #include "rviz_default_plugins/displays/image/ros_image_texture.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cmath>
 #include <deque>
 #include <limits>
 #include <map>
@@ -45,6 +47,7 @@
 
 #include <cstring>
 
+#include <OgreHardwarePixelBuffer.h>  // NOLINT: cpplint cannot handle include order
 #include <OgrePixelFormat.h>  // NOLINT: cpplint cannot handle include order
 #include <OgreTextureManager.h>  // NOLINT: cpplint cannot handle include order
 
@@ -54,6 +57,8 @@
 #include "rviz_common/logging.hpp"
 #include "rviz_common/uniform_string_stream.hpp"
 
+#include "gpu_image_converter.hpp"
+
 namespace rviz_default_plugins
 {
 namespace displays
@@ -61,9 +66,13 @@ namespace displays
 
 ROSImageTexture::ROSImageTexture()
 : new_image_(false),
+  texture_width_(0),
+  texture_height_(0),
+  texture_format_(Ogre::PF_UNKNOWN),
   width_(0),
   height_(0),
-  median_frames_(5)
+  median_frames_(5),
+  linear_input_(false)
 {
   empty_image_.load("no_image.png", "rviz_rendering");
 
@@ -83,12 +92,80 @@ ROSImageTexture::~ROSImageTexture()
   current_image_.reset();
 }
 
+void ROSImageTexture::setLinearInput(bool linear_input)
+{
+  linear_input_ = linear_input;
+}
+
+void ROSImageTexture::setDownsample(Downsample mode, uint32_t max_width, uint32_t max_height)
+{
+  std::lock_guard<std::mutex> lock(mutex_);
+  downsample_ = mode;
+  downsample_max_width_ = max_width;
+  downsample_max_height_ = max_height;
+}
+
+// The factor that keeps the image at least max_width x max_height; 0 bounds nothing.
+static uint32_t downsampleFactor(
+  uint32_t width, uint32_t height, uint32_t max_width, uint32_t max_height)
+{
+  uint32_t k = std::numeric_limits<uint32_t>::max();
+  if (max_width > 0) {
+    k = std::min(k, width / max_width);
+  }
+  if (max_height > 0) {
+    k = std::min(k, height / max_height);
+  }
+  return k == std::numeric_limits<uint32_t>::max() ? 1 : std::max<uint32_t>(k, 1);
+}
+
+// Shrinks a packed image of `channels` 8-bit channels by k. The last block of a row or column
+// may be partial, so the result covers the whole image: ceil(width / k) x ceil(height / k).
+static void downsampleImage(
+  const uint8_t * src, uint32_t width, uint32_t height, uint32_t channels, uint32_t k, bool box,
+  std::vector<uint8_t> & out, uint32_t & out_width, uint32_t & out_height)
+{
+  out_width = (width + k - 1) / k;
+  out_height = (height + k - 1) / k;
+  out.resize(static_cast<size_t>(out_width) * out_height * channels);
+  const size_t row = static_cast<size_t>(width) * channels;
+  uint8_t * dst = out.data();
+  for (uint32_t oy = 0; oy < out_height; ++oy) {
+    const uint32_t y0 = oy * k;
+    const uint32_t y1 = std::min(height, y0 + k);
+    for (uint32_t ox = 0; ox < out_width; ++ox) {
+      const uint32_t x0 = ox * k;
+      if (!box) {
+        std::memcpy(dst, src + y0 * row + static_cast<size_t>(x0) * channels, channels);
+        dst += channels;
+        continue;
+      }
+      const uint32_t x1 = std::min(width, x0 + k);
+      uint32_t sum[4] = {0, 0, 0, 0};
+      for (uint32_t y = y0; y < y1; ++y) {
+        const uint8_t * p = src + y * row + static_cast<size_t>(x0) * channels;
+        for (uint32_t x = x0; x < x1; ++x, p += channels) {
+          for (uint32_t c = 0; c < channels; ++c) {
+            sum[c] += p[c];
+          }
+        }
+      }
+      const uint32_t n = (y1 - y0) * (x1 - x0);
+      for (uint32_t c = 0; c < channels; ++c) {
+        *dst++ = static_cast<uint8_t>((sum[c] + n / 2) / n);
+      }
+    }
+  }
+}
+
 void ROSImageTexture::clear()
 {
   std::lock_guard<std::mutex> lock(mutex_);
 
   texture_->unload();
+  texture_->setUsage(Ogre::TU_DEFAULT);
   texture_->loadImage(empty_image_);
+  texture_format_ = Ogre::PF_UNKNOWN;
 
   new_image_ = false;
   current_image_.reset();
@@ -231,35 +308,66 @@ bool ROSImageTexture::update()
     }
   }
 
+  // Only packed 8-bit mono, RGB and RGBA: Bayer, YUV and wider types keep their own converters.
+  namespace enc = sensor_msgs::image_encodings;
+  if (downsample_ != Downsample::OFF && bpp != 0 && !enc::isBayer(image->encoding) &&
+    enc::bitDepth(image->encoding) == 8 && stride_ == width_ * bpp &&
+    data_size >= static_cast<size_t>(stride_) * height_)
+  {
+    const uint32_t k = downsampleFactor(
+      width_, height_, downsample_max_width_, downsample_max_height_);
+    if (k > 1) {
+      uint32_t out_width = 0;
+      uint32_t out_height = 0;
+      downsampleImage(
+        data_ptr, width_, height_, static_cast<uint32_t>(bpp), k,
+        downsample_ == Downsample::BOX, downsampled_, out_width, out_height);
+      width_ = out_width;
+      height_ = out_height;
+      stride_ = static_cast<uint32_t>(out_width * bpp);
+      data_ptr = downsampled_.data();
+      data_size = downsampled_.size();
+    }
+  }
+
+  if (convertOnGpu(image->encoding, data_ptr, data_size)) {
+    return true;
+  }
+
   ImageData image_data = setFormatAndNormalizeDataIfNecessary(
     image->encoding, data_ptr, data_size);
 
-  const size_t bytes_per_pixel = Ogre::PixelUtil::getNumElemBytes(image_data.pixel_format_);
-  if (bytes_per_pixel == 0 ||
-    image_data.size_in_bytes_ / bytes_per_pixel < static_cast<uint64_t>(width_) * height_)
-  {
+  const size_t expected_size =
+    Ogre::PixelUtil::getMemorySize(width_, height_, 1, image_data.pixel_format_);
+  if (image_data.size_in_bytes_ != expected_size) {
     RVIZ_COMMON_LOG_ERROR_STREAM(
-      "Image data size " << image_data.size_in_bytes_ <<
-        " smaller than width * height * bytes per pixel (" <<
-        static_cast<uint64_t>(width_) * height_ * bytes_per_pixel << ")");
+      "Error loading image: data size " << image_data.size_in_bytes_ <<
+        " does not match calculated image size " << expected_size);
     return false;
   }
 
-  Ogre::Image ogre_image;
+  auto pixels = const_cast<uint8_t *>(image_data.data_ptr_);
   try {
-    Ogre::DataStreamPtr pixel_stream;
-    pixel_stream.reset(
-      new Ogre::MemoryDataStream(
-        const_cast<uint8_t *>(&image_data.data_ptr_[0]),
-        image_data.size_in_bytes_));
-    ogre_image.loadRawData(pixel_stream, width_, height_, 1, image_data.pixel_format_, 1, 0);
+    if (width_ == texture_width_ && height_ == texture_height_ &&
+      image_data.pixel_format_ == texture_format_)
+    {
+      texture_->getBuffer()->blitFromMemory(
+        Ogre::PixelBox(width_, height_, 1, image_data.pixel_format_, pixels));
+    } else {
+      Ogre::Image ogre_image;
+      ogre_image.loadDynamicImage(pixels, width_, height_, 1, image_data.pixel_format_);
+      texture_->unload();
+      texture_->setUsage(Ogre::TU_DEFAULT);
+      texture_->loadImage(ogre_image);
+      texture_width_ = width_;
+      texture_height_ = height_;
+      texture_format_ = image_data.pixel_format_;
+    }
   } catch (const Ogre::Exception & e) {
     RVIZ_COMMON_LOG_ERROR_STREAM("Error loading image: " << e.what());
+    texture_format_ = Ogre::PF_UNKNOWN;
     return false;
   }
-
-  texture_->unload();
-  texture_->loadImage(ogre_image);
 
   return true;
 }
@@ -572,6 +680,116 @@ ROSImageTexture::setFormatAndNormalizeDataIfNecessary(
   } else {
     throw UnsupportedImageEncoding(encoding);
   }
+}
+
+// sRGB transfer of a linear value in [0, 1], as in rviz PR #1749.
+static double srgbEncode(double linear)
+{
+  if (linear <= 0.0031308) {
+    return 12.92 * linear;
+  }
+  return 1.055 * std::pow(linear, 1.0 / 2.4) - 0.055;
+}
+
+static uint8_t srgbByte(double linear)
+{
+  return static_cast<uint8_t>(std::lround(std::clamp(srgbEncode(linear), 0.0, 1.0) * 255.0));
+}
+
+bool ROSImageTexture::convertOnGpu(
+  const std::string & encoding, const uint8_t * data_ptr, size_t data_size_in_bytes)
+{
+  namespace enc = sensor_msgs::image_encodings;
+  const size_t pixels = static_cast<size_t>(width_) * height_;
+  const bool gray16 = encoding == enc::TYPE_16UC1 || encoding == enc::TYPE_16SC1 ||
+    encoding == enc::MONO16;
+  const bool float32 = encoding == enc::TYPE_32FC1;
+  const bool bayer = enc::isBayer(encoding);
+  if (!(gray16 || float32 || bayer) || pixels == 0 || !GpuImageConverter::supported()) {
+    return false;
+  }
+  const size_t bytes_per_pixel = static_cast<size_t>(enc::bitDepth(encoding) / 8);
+  if (data_size_in_bytes < pixels * bytes_per_pixel) {
+    return false;
+  }
+
+  GpuImageConverter::Params params;
+  double min_value = 0.0;
+  double max_value = 0.0;
+  if (float32) {
+    params.mode = GpuImageConverter::FLOAT32;
+    getMinimalAndMaximalValueToNormalize<float>(
+      reinterpret_cast<const float *>(data_ptr), pixels, min_value, max_value);
+    params.min = min_value;
+    params.range = max_value - min_value;
+    if (!std::isfinite(params.range)) {
+      params.range = 0.0;
+    }
+  } else if (gray16 || bytes_per_pixel == 2) {
+    getMinimalAndMaximalValueToNormalize<uint16_t>(
+      reinterpret_cast<const uint16_t *>(data_ptr), pixels, min_value, max_value);
+    const double range = max_value - min_value;
+    lut_.assign(65536, 0);
+    if (range > 0.0 && std::isfinite(range)) {
+      for (size_t i = 0; i < lut_.size(); ++i) {
+        const double value = static_cast<double>(i);
+        if (gray16) {
+          // Same arithmetic as convertTo8bit.
+          lut_[i] = static_cast<uint8_t>(
+            std::clamp((value - min_value) / range, 0.0, 1.0) * 255u);
+        } else if (linear_input_) {
+          const double scaled = std::clamp((value - min_value) * (65535.0 / range), 0.0, 65535.0);
+          lut_[i] = srgbByte(static_cast<double>(std::lround(scaled)) / 65535.0);
+        } else {
+          lut_[i] = static_cast<uint8_t>(
+            std::lround(std::clamp((value - min_value) * (255.0 / range), 0.0, 255.0)));
+        }
+      }
+    }
+    params.mode = gray16 ? GpuImageConverter::GRAY16 : GpuImageConverter::BAYER16;
+    params.lut = lut_.data();
+  } else {
+    params.mode = GpuImageConverter::BAYER8;
+    if (linear_input_) {
+      static const std::array<uint8_t, 256> srgb = []() {
+          std::array<uint8_t, 256> table;
+          for (size_t i = 0; i < table.size(); ++i) {
+            table[i] = srgbByte(static_cast<double>(i) / 255.0);
+          }
+          return table;
+        }();
+      params.lut = srgb.data();
+    }
+  }
+  if (bayer) {
+    // Position of the red sample in the 2x2 cell.
+    params.red_row = encoding.find("bggr") != std::string::npos ||
+      encoding.find("gbrg") != std::string::npos ? 1 : 0;
+    params.red_col = encoding.find("bggr") != std::string::npos ||
+      encoding.find("grbg") != std::string::npos ? 1 : 0;
+  }
+
+  if (width_ != texture_width_ || height_ != texture_height_ ||
+    texture_format_ != Ogre::PF_BYTE_RGBA || texture_->getUsage() != Ogre::TU_RENDERTARGET)
+  {
+    // The converter renders into the texture the displays already sample.
+    texture_->unload();
+    texture_->setUsage(Ogre::TU_RENDERTARGET);
+    texture_->setTextureType(Ogre::TEX_TYPE_2D);
+    texture_->setFormat(Ogre::PF_BYTE_RGBA);
+    texture_->setWidth(width_);
+    texture_->setHeight(height_);
+    texture_->setNumMipmaps(0);
+    texture_->createInternalResources();
+    texture_width_ = width_;
+    texture_height_ = height_;
+    texture_format_ = Ogre::PF_BYTE_RGBA;
+  }
+  if (!gpu_converter_) {
+    gpu_converter_ = std::make_unique<GpuImageConverter>();
+  }
+  gpu_converter_->convert(data_ptr, width_, height_, params, texture_);
+  return true;
 }
 
 void ROSImageTexture::addMessage(sensor_msgs::msg::Image::ConstSharedPtr msg)

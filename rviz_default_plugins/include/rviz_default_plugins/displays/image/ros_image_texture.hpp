@@ -82,6 +82,8 @@ struct ImageData final
   bool has_ownership_;
 };
 
+class GpuImageConverter;
+
 class ROSImageTexture : public ROSImageTextureIface
 {
 public:
@@ -122,6 +124,12 @@ public:
   RVIZ_DEFAULT_PLUGINS_PUBLIC
   void setMedianFrames(unsigned median_frames) override;
 
+  RVIZ_DEFAULT_PLUGINS_PUBLIC
+  void setLinearInput(bool linear_input) override;
+
+  RVIZ_DEFAULT_PLUGINS_PUBLIC
+  void setDownsample(Downsample mode, uint32_t max_width, uint32_t max_height) override;
+
 private:
   template<typename T>
   void getMinimalAndMaximalValueToNormalize(
@@ -134,6 +142,8 @@ private:
 
   ImageData setFormatAndNormalizeDataIfNecessary(
     const std::string & encoding, const uint8_t * data_ptr, size_t data_size_in_bytes);
+  bool convertOnGpu(
+    const std::string & encoding, const uint8_t * data_ptr, size_t data_size_in_bytes);
 
   sensor_msgs::msg::Image::ConstSharedPtr current_image_;
   std::mutex mutex_;
@@ -141,6 +151,9 @@ private:
 
   Ogre::TexturePtr texture_;
   Ogre::Image empty_image_;
+  uint32_t texture_width_;
+  uint32_t texture_height_;
+  Ogre::PixelFormat texture_format_;
 
   uint32_t width_;
   uint32_t height_;
@@ -153,6 +166,14 @@ private:
   unsigned median_frames_;
   std::deque<double> min_buffer_;
   std::deque<double> max_buffer_;
+
+  bool linear_input_;
+  std::vector<uint8_t> lut_;
+  std::unique_ptr<GpuImageConverter> gpu_converter_;
+  Downsample downsample_ = Downsample::OFF;
+  uint32_t downsample_max_width_ = 0;
+  uint32_t downsample_max_height_ = 0;
+  std::vector<uint8_t> downsampled_;
 };
 
 }  // namespace displays
