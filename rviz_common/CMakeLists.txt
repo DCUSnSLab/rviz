@@ -222,6 +222,7 @@ set(rviz_common_source_files
   src/rviz_common/properties/tf_frame_property.cpp
   src/rviz_common/properties/vector_property.cpp
   src/rviz_common/render_panel.cpp
+  src/rviz_common/ros_integration/gui_dispatch_executor.cpp
   src/rviz_common/ros_integration/ros_client_abstraction.cpp
   src/rviz_common/ros_integration/ros_node_abstraction.cpp
   src/rviz_common/ros_topic_utils.cpp
@@ -407,6 +408,7 @@ if(BUILD_TESTING)
     test/properties/qos_profile_property_test.cpp
     test/visualizer_app_test.cpp
     test/ros_node_abstraction_test.cpp
+    test/gui_dispatch_executor_test.cpp
     test/ros_topic_utils_test.cpp
     test/transformation/identity_frame_transformer_test.cpp
     ${TEST_SUPPORT_OBJECTS}
